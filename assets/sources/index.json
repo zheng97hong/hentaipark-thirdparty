@@ -1742,6 +1742,16 @@
       "file": "erome.js",
       "description": "Erome 公开相册浏览与搜索。"
     },
+{
+  "key": "erome-video",
+  "name": "Erome Videos",
+  "version": "0.1.0",
+  "minAppVersion": "0.13.6",
+  "type": "video",
+  "category": "adult",
+  "file": "erome-video.js",
+  "description": "Erome album videos with native playback."
+},
     {
       "key": "eroticbeauties",
       "name": "EroticBeauties",
