@@ -1,130 +1,223 @@
 (function () {
-const CONFIG = {
-  "manifest": {
-    "key": "erome",
-    "name": "Erome",
-    "version": "0.0.2",
-    "minAppVersion": "0.1.0",
-    "type": "comic",
-    "category": "gallery",
-    "color": "#7C3AED",
-    "description": "Erome 公开相册浏览与搜索。",
-    "homepage": "https://www.erome.com",
-    "domains": [
-      "erome.com"
-    ],
-    "imageHeaders": {
-      "Referer": "https://www.erome.com/"
-    },
-    "network": {
-      "mode": "auto",
-      "origin": "https://www.erome.com",
-      "vpnHint": true
-    },
-    "defaultFeed": "latest",
-    "feeds": [
-      {
-        "key": "latest",
-        "label": "最新"
+  const BASE = 'https://www.erome.com';
+  const REFERER = BASE + '/';
+  const MAX_PAGE_BYTES = 6 * 1024 * 1024;
+
+  Park.register({
+    apiVersion: 2,
+    key: 'erome',
+    name: 'Erome',
+    version: '0.1.0',
+    minAppVersion: '0.15.6',
+    type: 'video',
+    category: 'adult',
+    color: '#7C3AED',
+    description: 'Erome albums with mixed image and video media.',
+    homepage: BASE,
+    domains: ['erome.com'],
+    language: 'en',
+    network: { mode: 'auto', origin: BASE, vpnHint: true },
+    imageHeaders: { Referer: REFERER },
+    media: { mode: 'native', scope: 'session', origin: BASE },
+    linkPatterns: ['erome\\.com/a/([a-zA-Z0-9_-]{2,128})(?:[/?#]|$)'],
+    idPattern: '^[a-zA-Z0-9_-]{2,128}$',
+    idExample: 'exampleAlbumId',
+    defaultFeed: 'latest',
+    feeds: [{ key: 'latest', label: 'Latest' }],
+    searchHint: 'Search Erome albums',
+
+    validId(value) {
+      const id = String(value || '');
+      if (!/^[a-zA-Z0-9_-]{2,128}$/.test(id)) {
+        throw Park.error('NOT_FOUND', 'Invalid Erome album ID');
       }
-    ],
-    "language": "en"
-  },
-  "base": "https://www.erome.com/",
-  "latest": "/explore",
-  "search": "/search?q={q}&page={page}",
-  "pageStyle": "query",
-  "cardPath": "/a/",
-  "fullPage": 12
-};
-Park.register({
-  ...CONFIG.manifest,
-  async feed(key, { page }) {
-    const html = await this.http.text(genericAlbumUrl(CONFIG.latest, page));
-    return genericAlbumList(html, page);
-  },
-  async search({ keyword = '', page = 1 } = {}) {
-    const path = CONFIG.search.replace('{q}', encodeURIComponent(keyword)).replace('{page}', String(page));
-    const html = await this.http.text(genericAlbumUrl(path, page));
-    return genericAlbumList(html, page);
-  },
-  async detail(id, preview) {
-    const url = genericAlbumDetailUrl(id);
-    const doc = Park.html.parse(await this.http.text(url));
-    const images = genericAlbumImages(doc);
-    const title = Park.html.text(doc.querySelector('h1,.entry-title,.album-title')) || preview?.title || doc.title;
-    if (!title) throw Park.error('NOT_FOUND', '图集不存在');
-    return {
-      id, title, cover: preview?.cover || images[0] || '', pages: images.length,
-      description: doc.querySelector('meta[name="description"]')?.getAttribute('content') || '',
-      chapters: null, singleChapterId: '_', url,
-      mediaKind: 'comic', contentDomain: CONFIG.manifest.category,
-    };
-  },
-  async chapter(id) {
-    const doc = Park.html.parse(await this.http.text(genericAlbumDetailUrl(id)));
-    const pages = genericAlbumImages(doc).map(url => ({ url }));
-    if (!pages.length) throw Park.error('PARSE', '未找到图集图片');
-    return { pages };
-  },
-});
+      return id;
+    },
+    albumUrl(id) { return BASE + '/a/' + this.validId(id); },
+    mediaUrl(value, base = BASE) {
+      const url = Park.url.parse(value, base);
+      if (!url || url.protocol !== 'https:') return '';
+      if (url.hostname !== 'erome.com' && !url.hostname.endsWith('.erome.com')) return '';
+      return url.href;
+    },
+    async getPage(url) {
+      const response = await this.http.get(url, { timeout: 30000 });
+      if (response.status === 404) throw Park.error('NOT_FOUND', 'Erome album not found');
+      if (!response.ok) throw Park.error('HTTP', 'Erome request failed', {
+        status: response.status,
+        url: response.url || url,
+      });
+      if (response.body.length > MAX_PAGE_BYTES) throw Park.error('PARSE', 'Erome page is too large');
+      const finalUrl = response.url || url;
+      return { doc: Park.html.parse(response.body), html: response.body, url: finalUrl };
+    },
+    async listing(url, req = {}) {
+      const page = Math.max(1, Math.floor(Number(req.page) || 1));
+      const target = req.cursor || (page > 1
+        ? url + (url.includes('?') ? '&' : '?') + 'page=' + page
+        : url);
+      const { doc, url: finalUrl } = await this.getPage(target);
+      const items = [];
+      const seen = new Set();
+      for (const link of doc.querySelectorAll('a[href*="/a/"]')) {
+        let album;
+        try { album = new URL(link.getAttribute('href'), finalUrl); } catch (_) { continue; }
+        if (album.protocol !== 'https:' || album.hostname !== 'www.erome.com') continue;
+        const match = album.pathname.match(/^\/a\/([a-zA-Z0-9_-]{2,128})\/?$/);
+        if (!match || seen.has(match[1])) continue;
+        const card = link.closest('article,.album,.post,.card,.item,.gallery-item') || link;
+        const image = card.querySelector('img');
+        const title = Park.html.text(card.querySelector('h1,h2,h3,.title,.album-title')) ||
+          image?.getAttribute('alt') || link.getAttribute('title') || Park.html.text(link);
+        if (!title || title.length > 500) continue;
+        seen.add(match[1]);
+        items.push({
+          id: match[1],
+          title: title.replace(/\s+/g, ' ').trim(),
+          cover: imageUrl(image, finalUrl),
+          mediaKind: 'mixed',
+          contentDomain: 'adult',
+        });
+      }
+      const next = doc.querySelector('a[rel="next"][href],a.next[href],.pagination a.next[href]');
+      let cursor;
+      if (next) {
+        try { cursor = new URL(next.getAttribute('href'), finalUrl).href; } catch (_) {}
+      }
+      return { items, page, hasNext: Boolean(cursor) || items.length >= 12, cursor };
+    },
+    async feed(key, req = {}) {
+      if (key !== 'latest') throw Park.error('CONFIG', 'Unknown Erome feed');
+      return this.listing(BASE + '/explore', req);
+    },
+    async search(req = {}) {
+      const keyword = String(req.keyword || '').trim();
+      if (!keyword) return { items: [], page: 1, hasNext: false };
+      return this.listing(BASE + '/search?q=' + encodeURIComponent(keyword), req);
+    },
+    async detail(value, preview) {
+      const id = this.validId(value);
+      const { doc, url } = await this.getPage(this.albumUrl(id));
+      const title = Park.html.text(doc.querySelector('h1,.entry-title,.album-title')) ||
+        doc.querySelector('meta[property="og:title"]')?.getAttribute('content') || preview?.title || doc.title;
+      if (!title) throw Park.error('PARSE', 'Could not read Erome album title');
+      const media = this.extractMedia(doc, url);
+      if (!media.length) throw Park.error('PARSE', 'No accessible media found in this Erome album');
+      const firstImage = media.find(item => item.type === 'image');
+      const videoItems = media.filter(item => item.type === 'video');
+      const chapters = videoItems.map((item, index) => ({
+        id: item.id,
+        title: item.label || ('Video ' + (index + 1)),
+      }));
+      return {
+        id,
+        title,
+        cover: doc.querySelector('meta[property="og:image"]')?.getAttribute('content') ||
+          firstImage?.url || preview?.cover || '',
+        coverAspect: 16 / 9,
+        description: doc.querySelector('meta[name="description"]')?.getAttribute('content') || '',
+        url,
+        mediaKind: 'mixed',
+        presentation: 'media',
+        media,
+        contentDomain: 'adult',
+        chapters: chapters.length > 1 ? chapters : null,
+        ...(chapters.length === 1 ? { singleChapterId: chapters[0].id } : {}),
+      };
+    },
+    extractMedia(doc, pageUrl) {
+      const result = [];
+      const seen = new Set();
+      let imageIndex = 0;
+      let videoIndex = 0;
+      const addImage = raw => {
+        const url = this.mediaUrl(raw, pageUrl);
+        if (!url || seen.has('image:' + url) || isDecorative(url)) return;
+        seen.add('image:' + url);
+        imageIndex += 1;
+        result.push({ id: 'image-' + imageIndex, type: 'image', url });
+      };
+      const addVideo = (raw, poster, label) => {
+        const url = this.mediaUrl(raw, pageUrl);
+        if (!url || seen.has('video:' + url) || !isVideoUrl(url)) return;
+        seen.add('video:' + url);
+        videoIndex += 1;
+        const preview = this.mediaUrl(poster, pageUrl);
+        result.push({
+          id: 'video-' + videoIndex,
+          type: 'video',
+          url,
+          ...(url.toLowerCase().includes('.m3u8') ? { format: 'hls' } : { format: 'mp4' }),
+          headers: { Referer: pageUrl },
+          ...(preview ? { preview } : {}),
+          label: label || ('Video ' + videoIndex),
+        });
+      };
 
-function genericAlbumUrl(path, page) {
-  let value = path || '/';
-  if (value.includes('{page}')) return new URL(value.replace('{page}', String(page)), CONFIG.base).href;
-  if (page > 1) {
-    if (CONFIG.pageStyle === 'query') value += (value.includes('?') ? '&' : '?') + 'page=' + page;
-    else value = value.replace(/\/$/, '') + `/page/${page}/`;
+      const nodes = doc.querySelectorAll(
+        '.media-group img,.media-group video,article img,article video,' +
+        '.entry-content img,.entry-content video,.post-content img,.post-content video,' +
+        '.album-content img,.album-content video,.gallery img,.gallery video,main img,main video'
+      );
+      for (const node of nodes) {
+        if (node.tagName.toLowerCase() === 'img') {
+          const raw = node.getAttribute('data-src') || node.getAttribute('data-original') ||
+            node.getAttribute('src') || lastSrcsetUrl(node.getAttribute('srcset'));
+          addImage(raw);
+          continue;
+        }
+        const poster = node.getAttribute('poster') || '';
+        const direct = node.getAttribute('src') || node.getAttribute('data-src');
+        if (direct) addVideo(direct, poster);
+        for (const source of node.querySelectorAll('source[src],source[data-src]')) {
+          addVideo(source.getAttribute('src') || source.getAttribute('data-src'), poster,
+            source.getAttribute('label') || source.getAttribute('res'));
+        }
+      }
+
+      // Erome sometimes embeds video URLs in page JSON rather than <video><source>.
+      const html = doc.documentElement?.outerHTML || '';
+      const pattern = /https?:\\?\/\\?\/[^"'\s<>\\]+?\.(?:mp4|m3u8|webm)(?:\?[^"'\s<>\\]*)?/ig;
+      let match;
+      while ((match = pattern.exec(html))) {
+        addVideo(match[0].replace(/\\\//g, '/').replace(/\\u0026/g, '&'));
+      }
+      return result;
+    },
+    async videos(value, episodeId = '_') {
+      const id = this.validId(value);
+      const { doc, url } = await this.getPage(this.albumUrl(id));
+      const videos = this.extractMedia(doc, url).filter(item => item.type === 'video');
+      if (!videos.length) throw Park.error('UNSUPPORTED', 'No playable video source was found in this Erome album');
+      const selected = episodeId === '_' ? videos[0] : videos.find(item => item.id === episodeId);
+      if (!selected) throw Park.error('NOT_FOUND', 'Erome video not found');
+      return [{
+        url: selected.url,
+        quality: 0,
+        label: selected.label || 'Video',
+        format: selected.format,
+        headers: selected.headers,
+        preferred: true,
+      }];
+    },
+  });
+
+  function imageUrl(image, base) {
+    if (!image) return '';
+    const raw = image.getAttribute('data-src') || image.getAttribute('data-original') ||
+      image.getAttribute('src') || lastSrcsetUrl(image.getAttribute('srcset'));
+    try {
+      const url = new URL(raw, base);
+      if (url.protocol !== 'https:' || (url.hostname !== 'erome.com' && !url.hostname.endsWith('.erome.com'))) return '';
+      return url.href;
+    } catch (_) { return ''; }
   }
-  return new URL(value, CONFIG.base).href;
-}
-
-function genericAlbumDetailUrl(id) {
-  const url = new URL(String(id).replace(/^\/+/, ''), CONFIG.base);
-  if (url.protocol !== 'https:' || url.hostname !== new URL(CONFIG.base).hostname) throw Park.error('NOT_FOUND', '图集不存在');
-  return url.href;
-}
-
-function genericAlbumList(html, page) {
-  const doc = Park.html.parse(html);
-  if (/^\s*Connecting/i.test(doc.title || '')) {
-    throw Park.error('UNSUPPORTED', '站点入口需要浏览器跳转，请稍后重试');
+  function lastSrcsetUrl(value) {
+    return value ? value.split(',').pop().trim().split(/\s+/)[0] : '';
   }
-  const items = [];
-  const seen = new Set();
-  for (const link of doc.querySelectorAll(CONFIG.cardPath ? `a[href*="${CONFIG.cardPath}"]` : 'article a[href],.album a[href],.post a[href],.card[href],a.card')) {
-    let url;
-    try { url = new URL(link.getAttribute('href'), CONFIG.base); } catch (_) { continue; }
-    if (url.protocol !== 'https:' || url.hostname !== new URL(CONFIG.base).hostname) continue;
-    const id = url.pathname.replace(/^\/+|\/+$/g, '');
-    if (!id || seen.has(id) || /^(?:category|tag|tags|page|search|login|register|privacy|dmca|contact|about|terms|coser|model|models)(?:\/|$)/i.test(id)) continue;
-    const container = link.closest('article,.album,.post,.card') || link;
-    const image = container.querySelector('img') || link.querySelector('img');
-    const title = image?.getAttribute('alt') || link.getAttribute('title') || Park.html.text(container.querySelector('h1,h2,h3,.title,.entry-title')) || Park.html.text(link);
-    if (!title || title.length > 500) continue;
-    seen.add(id);
-    items.push({ id, title: title.replace(/\s+/g, ' ').trim(), cover: genericAlbumImage(image), mediaKind: 'comic', contentDomain: CONFIG.manifest.category });
+  function isVideoUrl(url) { return /\.(?:mp4|m3u8|webm)(?:$|[?#])/i.test(url); }
+  function isDecorative(url) {
+    return /\/(?:avatars?|logos?|icons?|emoji)\//i.test(url) ||
+      /(?:logo|avatar|icon)\.(?:png|svg|webp|jpe?g)(?:$|[?#])/i.test(url);
   }
-  return { items, page, hasNext: Boolean(doc.querySelector('a.next,.nextpostslink,a[rel="next"],.pagination .next')) || items.length >= CONFIG.fullPage };
-}
-
-function genericAlbumImage(image) {
-  if (!image) return '';
-  let value = image.getAttribute('data-src') || image.getAttribute('data-original') || image.getAttribute('src') || '';
-  if ((!value || value.startsWith('data:')) && image.getAttribute('srcset')) value = image.getAttribute('srcset').split(',').pop().trim().split(' ')[0];
-  try { return new URL(value, CONFIG.base).href; } catch (_) { return ''; }
-}
-
-function genericAlbumImages(doc) {
-  const result = [];
-  const seen = new Set();
-  const nodes = doc.querySelectorAll('.media-group .img[data-src],.media-group img.img-front,.media-group video[poster],article img,.entry-content img,.post-content img,.album-content img,.gallery img,main img');
-  for (const node of nodes) {
-    const url = node.getAttribute('data-src') || node.getAttribute('poster') || genericAlbumImage(node);
-    if (!url || seen.has(url) || /\/(?:avatars?|logos?|icons?|emoji)\//i.test(url) || /(?:logo|avatar|icon)\.(?:png|svg|webp|jpg)/i.test(url)) continue;
-    seen.add(url);
-    result.push(url);
-  }
-  return result;
-}
 })();
