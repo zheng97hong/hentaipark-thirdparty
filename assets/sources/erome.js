@@ -7,7 +7,7 @@
     apiVersion: 2,
     key: 'erome',
     name: 'Erome',
-    version: '0.1.0',
+    version: '0.1.1',
     minAppVersion: '0.15.6',
     type: 'video',
     category: 'adult',
@@ -62,7 +62,8 @@
       for (const link of doc.querySelectorAll('a[href*="/a/"]')) {
         let album;
         try { album = new URL(link.getAttribute('href'), finalUrl); } catch (_) { continue; }
-        if (album.protocol !== 'https:' || album.hostname !== 'www.erome.com') continue;
+        if (album.protocol !== 'https:' ||
+            (album.hostname !== 'erome.com' && !album.hostname.endsWith('.erome.com'))) continue;
         const match = album.pathname.match(/^\/a\/([a-zA-Z0-9_-]{2,128})\/?$/);
         if (!match || seen.has(match[1])) continue;
         const card = link.closest('article,.album,.post,.card,.item,.gallery-item') || link;
@@ -155,12 +156,13 @@
       };
 
       const nodes = doc.querySelectorAll(
-        '.media-group img,.media-group video,article img,article video,' +
+        '.media-group img,.media-group .img[data-src],.media-group video,article img,article video,' +
         '.entry-content img,.entry-content video,.post-content img,.post-content video,' +
         '.album-content img,.album-content video,.gallery img,.gallery video,main img,main video'
       );
       for (const node of nodes) {
-        if (node.tagName.toLowerCase() === 'img') {
+        const tagName = String(node.tagName || '').toLowerCase();
+        if (tagName === 'img' || node.classList?.contains('img')) {
           const raw = node.getAttribute('data-src') || node.getAttribute('data-original') ||
             node.getAttribute('src') || lastSrcsetUrl(node.getAttribute('srcset'));
           addImage(raw);
